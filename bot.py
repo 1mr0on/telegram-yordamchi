@@ -10,6 +10,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 import ai
+import drive
 from finder import answer as med_answer, lookup as med_lookup
 from medicines import MEDS, NOTES
 from content import EVENING_EX, MEALS, MORNING_EX, MOM_EX, MOM_MEALS, MOM_TIPS
@@ -403,6 +404,45 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ai_reply(update, text)
 
 
+async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Oilaviy guruhdagi rasm/video/hujjatlarni Google Drive'ga saqlash."""
+    msg = update.message
+    if not msg or update.effective_chat.id != family_chat() or not drive.enabled():
+        return
+    if msg.photo:
+        f, ext, mime, kind = msg.photo[-1], "jpg", "image/jpeg", "Rasmlar"
+    elif msg.video:
+        f, ext, mime, kind = msg.video, "mp4", msg.video.mime_type or "video/mp4", "Videolar"
+    elif msg.video_note:
+        f, ext, mime, kind = msg.video_note, "mp4", "video/mp4", "Videolar"
+    elif msg.document:
+        f = msg.document
+        ext = (f.file_name or "file").rsplit(".", 1)[-1] if "." in (f.file_name or "") else "bin"
+        mime, kind = f.mime_type or "application/octet-stream", "Hujjatlar"
+    else:
+        return
+    size = getattr(f, "file_size", 0) or 0
+    if size > 20 * 1024 * 1024:
+        await msg.reply_text("⚠️ Fayl 20 MB dan katta, Telegram bot orqali yuklab bo'lmaydi. (Katta fayllar qo'llab-quvvatlanishi keyin ulanadi.)")
+        return
+    who = (msg.from_user.first_name if msg.from_user else "noma'lum").replace("/", "-")
+    stamp = msg.date.astimezone(TZ).strftime("%Y-%m-%d_%H-%M-%S")
+    name = f"{stamp}_{who}.{ext}"
+    sub = f"{kind}/{msg.date.astimezone(TZ).strftime('%Y-%m')}"
+    path = f"/tmp/{f.file_unique_id}.{ext}"
+    try:
+        tg = await context.bot.get_file(f.file_id)
+        await tg.download_to_drive(path)
+        await drive.upload(path, name, mime, sub)
+        await msg.set_reaction("👍")
+    except Exception:  # noqa: BLE001
+        log.exception("Drive yuklash xatosi")
+        await msg.reply_text("⚠️ Faylni Google Drive'ga saqlab bo'lmadi.")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
 @owner_only
 async def guruh(update, context):
     if update.effective_chat.type not in ("group", "supergroup"):
@@ -515,6 +555,7 @@ def main():
     }
     for name, fn in cmds.items():
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.Document.ALL, media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.run_polling()
 
