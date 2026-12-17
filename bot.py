@@ -338,6 +338,9 @@ async def qayd(update, context):
     await update.message.reply_text("✅ Saqlandi.")
 
 
+QWORDS = {"nima", "nega", "nimaga", "qanday", "qaysi", "qachon", "qayerda", "qayerga", "kim", "necha", "qancha", "qanaqa", "bormi", "mumkinmi", "aytib", "tushuntir", "maslahat", "yordam", "что", "как", "почему"}
+
+
 async def ai_reply(update: Update, text: str):
     if not ai.enabled():
         await update.message.reply_text("Bu savolga hozir javob bera olmayman (AI ulanmagan).")
@@ -390,13 +393,28 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # shaxsiy yozishma
     if is_owner(update):
-        med = med_lookup(text)
-        if med:  # qisqa xabar dori nomiga o'xshasa, dori ma'lumotini beramiz
+        low = text.lower()
+        if low.startswith("qayd"):  # aniq qayd: "qayd: bugun ..." yoki "qayd bugun ..."
+            body = re.sub(r"^qayd\w*[:\-\s]*", "", text, flags=re.I).strip()
+            if body:
+                save_note(body)
+                await msg.reply_text("✅ Qayd saqlandi.")
+                return
+        med = med_lookup(text.rstrip("?").strip())
+        if med:  # dori nomiga o'xshasa
             await msg.reply_text(med[:4000])
             return
+        question = text.endswith("?") or low.split()[0] in QWORDS
+        if not question and ai.enabled():
+            try:
+                question = await ai.is_question(text)
+            except Exception:  # noqa: BLE001
+                question = False
+        if question:
+            await ai_reply(update, text)
+            return
         save_note(text)
-        hint = " (Dori nomi bo'lsa — uyda topilmadi.)" if len(text.split()) <= 2 else ""
-        await msg.reply_text("✅ Qayd saqlandi." + hint)
+        await msg.reply_text("✅ Qayd saqlandi. (Savol bo'lsa — oxiriga ? qo'ying.)")
     elif await is_member(update, context):
         med = med_lookup(text)
         if med:
