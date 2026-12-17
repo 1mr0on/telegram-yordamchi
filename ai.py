@@ -9,7 +9,7 @@ from medicines import MEDS
 log = logging.getLogger("ai")
 PROVIDER = os.environ.get("AI_PROVIDER", "gemini").lower()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODELS = [m for m in (os.environ.get("GEMINI_MODEL", "gemini-3.5-flash"), "gemini-3.5-flash-lite", "gemini-flash-latest") if m]
+GEMINI_MODELS = [m for m in (os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), "gemini-3.1-flash-lite", "gemini-3.5-flash") if m]
 CLAUDE_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 
@@ -34,7 +34,7 @@ def system_prompt() -> str:
 async def ask(question: str, context: str = "", system: str = "", max_tokens: int = 1500, models=None) -> str:
     prompt = question if not context else f"(Oldingi xabar: {context})\n\nSavol: {question}"
     system = system or system_prompt()
-    async with httpx.AsyncClient(timeout=30) as c:
+    async with httpx.AsyncClient(timeout=20) as c:
         if PROVIDER == "claude":
             r = await c.post(
                 "https://api.anthropic.com/v1/messages",
@@ -73,5 +73,5 @@ CLASSIFY_SYSTEM = (
 
 
 async def is_question(text: str) -> bool:
-    out = await ask(text, system=CLASSIFY_SYSTEM, max_tokens=20, models=["gemini-3.5-flash-lite", "gemini-3.5-flash"])
+    out = await ask(text, system=CLASSIFY_SYSTEM, max_tokens=20, models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
     return "QUESTION" in out.upper()

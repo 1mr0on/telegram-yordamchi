@@ -375,6 +375,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat = update.effective_chat
     bot_name = (context.bot.username or "").lower()
+    log.info("xabar: chat=%s turi=%s egasi=%s", chat.id, chat.type, is_owner(update))
     if chat.type in ("group", "supergroup"):
         if chat.id != family_chat():
             return
