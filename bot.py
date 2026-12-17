@@ -1,0 +1,380 @@
+"""Shaxsiy yordamchi Telegram bot: kun tartibi, eslatmalar, qaydlar, ovqat va mashq takliflari."""
+import datetime as dt
+import logging
+import os
+import sqlite3
+from zoneinfo import ZoneInfo
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from content import EVENING_EX, MEALS, MORNING_EX, MOM_EX, MOM_MEALS, MOM_TIPS
+
+TOKEN = os.environ["BOT_TOKEN"]
+OWNER_ID = int(os.environ.get("OWNER_ID", "0"))  # 0 = birinchi /start bosgan odam egasi bo'ladi
+TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Tashkent"))
+DB_PATH = os.environ.get("DB_PATH", "data.db")
+
+DEFAULT_SCHEDULE = [
+    ("06:30", "Uyg'onish, 1 stakan iliq suv"),
+    ("06:45", "Ertalabki mashq (/mashq)"),
+    ("07:30", "Nonushta"),
+    ("13:00", "Tushlik"),
+    ("16:00", "Yengil tamaddi, suv iching"),
+    ("19:00", "Kechki ovqat"),
+    ("20:30", "Kechki mashq (/mashq)"),
+    ("22:00", "Kun qaydlarini yozish (/qayd)"),
+    ("23:00", "Uxlash"),
+]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
+
+
+# ---------- Ma'lumotlar bazasi ----------
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS schedule(id INTEGER PRIMARY KEY, time TEXT, text TEXT);
+            CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, day TEXT, time TEXT, text TEXT);
+            """
+        )
+        if not con.execute("SELECT 1 FROM schedule LIMIT 1").fetchone():
+            con.executemany("INSERT INTO schedule(time, text) VALUES(?, ?)", DEFAULT_SCHEDULE)
+
+
+def get_setting(key, default=None):
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with db() as con:
+        con.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (key, str(value)))
+
+
+def schedule_rows():
+    with db() as con:
+        return con.execute("SELECT id, time, text FROM schedule ORDER BY time").fetchall()
+
+
+def now():
+    return dt.datetime.now(TZ)
+
+
+def owner_chat():
+    v = get_setting("owner_chat")
+    return int(v) if v else None
+
+
+def is_owner(update: Update) -> bool:
+    uid = update.effective_user.id
+    allowed = OWNER_ID or int(get_setting("owner_user", "0") or 0)
+    return uid == allowed
+
+
+# ---------- Matnlar ----------
+def day_index():
+    return now().weekday()  # 0=Dushanba
+
+
+DAYS = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+
+
+def meal_text(mom=False):
+    menu = (MOM_MEALS if mom else MEALS)[day_index()]
+    title = "Onam uchun ratsion" if mom else "Bugungi ratsion"
+    lines = [f"🍽 {title} ({DAYS[day_index()]}):"]
+    for k, v in menu.items():
+        lines.append(f"• {k}: {v}")
+    if mom:
+        lines.append("\n" + MOM_TIPS)
+    return "\n".join(lines)
+
+
+def exercise_text(kind):
+    if kind == "ona":
+        return "🚶‍♀️ Onam uchun yengil mashqlar (25-35 daq):\n" + MOM_EX[day_index()]
+    src = MORNING_EX if kind == "ertalab" else EVENING_EX
+    title = "Ertalabki" if kind == "ertalab" else "Kechki"
+    return f"💪 {title} mashq ({DAYS[day_index()]}):\n" + src[day_index()]
+
+
+def schedule_text():
+    rows = schedule_rows()
+    if not rows:
+        return "Kun tartibi bo'sh. /qosh 07:00 Nonushta"
+    return "📋 Kun tartibi:\n" + "\n".join(f"{i}. {r['time']} — {r['text']}" for i, r in enumerate(rows, 1))
+
+
+def notes_text(day: str):
+    with db() as con:
+        rows = con.execute("SELECT time, text FROM notes WHERE day=? ORDER BY id", (day,)).fetchall()
+    if not rows:
+        return f"{day}: qaydlar yo'q."
+    return f"📝 {day}:\n" + "\n".join(f"• {r['time']} {r['text']}" for r in rows)
+
+
+# ---------- Eslatmalar ----------
+async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
+    chat = owner_chat()
+    if chat:
+        await context.bot.send_message(chat, f"⏰ {context.job.data}")
+
+
+async def morning_brief(context: ContextTypes.DEFAULT_TYPE):
+    chat = owner_chat()
+    if not chat:
+        return
+    text = f"☀️ Xayrli tong! Bugun {DAYS[day_index()]}.\n\n{schedule_text()}\n\n{meal_text()}\n\n{exercise_text('ertalab')}"
+    await context.bot.send_message(chat, text)
+    if get_setting("mom_on", "1") == "1":
+        await context.bot.send_message(chat, meal_text(mom=True) + "\n\n" + exercise_text("ona"))
+
+
+async def evening_brief(context: ContextTypes.DEFAULT_TYPE):
+    chat = owner_chat()
+    if not chat:
+        return
+    await context.bot.send_message(
+        chat,
+        f"🌙 Kun yakuni.\n{exercise_text('kechqurun')}\n\n"
+        "Bugungi kun haqida qayd yozing: nima qildingiz, nima yedingiz, o'zingizni qanday his qildingiz?\n"
+        "Shunchaki xabar yuboring — qayd sifatida saqlanadi.\n\n" + notes_text(now().strftime("%Y-%m-%d")),
+    )
+
+
+def reschedule(app: Application):
+    jq = app.job_queue
+    for job in jq.jobs():
+        job.schedule_removal()
+    for r in schedule_rows():
+        h, m = map(int, r["time"].split(":"))
+        jq.run_daily(send_reminder, dt.time(h, m, tzinfo=TZ), data=r["text"], name=f"s{r['id']}")
+    mh, mm = map(int, get_setting("morning", "06:35").split(":"))
+    eh, em = map(int, get_setting("evening", "21:45").split(":"))
+    jq.run_daily(morning_brief, dt.time(mh, mm, tzinfo=TZ), name="morning")
+    jq.run_daily(evening_brief, dt.time(eh, em, tzinfo=TZ), name="evening")
+    log.info("Rejalashtirilgan ishlar: %d", len(jq.jobs()))
+
+
+# ---------- Buyruqlar ----------
+HELP = """Buyruqlar:
+/bugun — bugungi reja, ratsion, mashq
+/reja — kun tartibi
+/qosh 07:00 matn — rejaga band qo'shish (har kuni eslatiladi)
+/ochir 3 — 3-bandni o'chirish
+/ovqat — bugungi ratsion
+/mashq — ertalab/kechki mashq
+/ona — onam uchun ratsion va mashq
+/qayd matn — qayd yozish (yoki shunchaki xabar yuboring)
+/qaydlar — bugungi qaydlar
+/hafta — oxirgi 7 kun qaydlari
+/vazn 82.5 — vaznni yozish
+/ona_vazn 90 — onamning vaznini yozish
+/vaznlar — vazn tarixi
+/vaqt 06:30 21:45 — ertalabki va kechki xabar vaqtlari
+/ona_ochir, /ona_yoq — onam rejasini o'chirish/yoqish"""
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not OWNER_ID and not get_setting("owner_user"):
+        set_setting("owner_user", update.effective_user.id)
+    if not is_owner(update):
+        await update.message.reply_text("Bu shaxsiy bot.")
+        return
+    set_setting("owner_chat", update.effective_chat.id)
+    reschedule(context.application)
+    await update.message.reply_text("Salom! Men sizning shaxsiy yordamchingizman.\n\n" + HELP)
+
+
+def owner_only(fn):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not is_owner(update):
+            return
+        await fn(update, context)
+
+    return wrapper
+
+
+@owner_only
+async def help_cmd(update, context):
+    await update.message.reply_text(HELP)
+
+
+@owner_only
+async def today(update, context):
+    await update.message.reply_text(f"{schedule_text()}\n\n{meal_text()}")
+    kind = "ertalab" if now().hour < 14 else "kechqurun"
+    await update.message.reply_text(exercise_text(kind))
+
+
+@owner_only
+async def reja(update, context):
+    await update.message.reply_text(schedule_text())
+
+
+@owner_only
+async def qosh(update, context):
+    try:
+        t = context.args[0]
+        dt.datetime.strptime(t, "%H:%M")
+        text = " ".join(context.args[1:]).strip()
+        assert text
+    except Exception:
+        await update.message.reply_text("Namuna: /qosh 07:00 Nonushta")
+        return
+    with db() as con:
+        con.execute("INSERT INTO schedule(time, text) VALUES(?, ?)", (t.zfill(5), text))
+    reschedule(context.application)
+    await update.message.reply_text("Qo'shildi.\n\n" + schedule_text())
+
+
+@owner_only
+async def ochir(update, context):
+    rows = schedule_rows()
+    try:
+        r = rows[int(context.args[0]) - 1]
+    except Exception:
+        await update.message.reply_text("Namuna: /ochir 3")
+        return
+    with db() as con:
+        con.execute("DELETE FROM schedule WHERE id=?", (r["id"],))
+    reschedule(context.application)
+    await update.message.reply_text("O'chirildi.\n\n" + schedule_text())
+
+
+@owner_only
+async def ovqat(update, context):
+    await update.message.reply_text(meal_text())
+
+
+@owner_only
+async def mashq(update, context):
+    await update.message.reply_text(exercise_text("ertalab") + "\n\n" + exercise_text("kechqurun"))
+
+
+@owner_only
+async def ona(update, context):
+    await update.message.reply_text(meal_text(mom=True) + "\n\n" + exercise_text("ona"))
+
+
+def save_note(text):
+    n = now()
+    with db() as con:
+        con.execute("INSERT INTO notes(day, time, text) VALUES(?, ?, ?)", (n.strftime("%Y-%m-%d"), n.strftime("%H:%M"), text))
+
+
+@owner_only
+async def qayd(update, context):
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text("Namuna: /qayd Bugun 8000 qadam yurdim")
+        return
+    save_note(text)
+    await update.message.reply_text("✅ Saqlandi.")
+
+
+@owner_only
+async def plain_note(update, context):
+    save_note(update.message.text)
+    await update.message.reply_text("✅ Qayd saqlandi.")
+
+
+@owner_only
+async def qaydlar(update, context):
+    await update.message.reply_text(notes_text(now().strftime("%Y-%m-%d")))
+
+
+@owner_only
+async def hafta(update, context):
+    parts = [notes_text((now() - dt.timedelta(days=i)).strftime("%Y-%m-%d")) for i in range(6, -1, -1)]
+    await update.message.reply_text("\n\n".join(parts)[:4000])
+
+
+async def _weight(update, context, who):
+    try:
+        w = float(context.args[0].replace(",", "."))
+    except Exception:
+        await update.message.reply_text("Namuna: /vazn 82.5")
+        return
+    save_note(f"[vazn:{who}] {w}")
+    await update.message.reply_text(f"⚖️ {who}: {w} kg yozildi.")
+
+
+@owner_only
+async def vazn(update, context):
+    await _weight(update, context, "men")
+
+
+@owner_only
+async def ona_vazn(update, context):
+    await _weight(update, context, "onam")
+
+
+@owner_only
+async def vaznlar(update, context):
+    with db() as con:
+        rows = con.execute("SELECT day, text FROM notes WHERE text LIKE '[vazn:%' ORDER BY id DESC LIMIT 30").fetchall()
+    if not rows:
+        await update.message.reply_text("Hali vazn yozilmagan. /vazn 82.5")
+        return
+    await update.message.reply_text("⚖️ Vazn tarixi:\n" + "\n".join(f"{r['day']} {r['text']}" for r in reversed(rows)))
+
+
+@owner_only
+async def vaqt(update, context):
+    try:
+        m, e = context.args[0], context.args[1]
+        dt.datetime.strptime(m, "%H:%M"), dt.datetime.strptime(e, "%H:%M")
+    except Exception:
+        await update.message.reply_text("Namuna: /vaqt 06:30 21:45")
+        return
+    set_setting("morning", m)
+    set_setting("evening", e)
+    reschedule(context.application)
+    await update.message.reply_text(f"Ertalabki xabar {m}, kechki xabar {e} da keladi.")
+
+
+@owner_only
+async def ona_ochir(update, context):
+    set_setting("mom_on", "0")
+    await update.message.reply_text("Onam rejasi ertalabki xabardan olib tashlandi.")
+
+
+@owner_only
+async def ona_yoq(update, context):
+    set_setting("mom_on", "1")
+    await update.message.reply_text("Onam rejasi ertalabki xabarga qo'shildi.")
+
+
+async def post_init(app: Application):
+    reschedule(app)
+
+
+def main():
+    init_db()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    cmds = {
+        "start": start, "help": help_cmd, "bugun": today, "reja": reja, "qosh": qosh, "ochir": ochir,
+        "ovqat": ovqat, "mashq": mashq, "ona": ona, "qayd": qayd, "qaydlar": qaydlar, "hafta": hafta,
+        "vazn": vazn, "ona_vazn": ona_vazn, "vaznlar": vaznlar, "vaqt": vaqt,
+        "ona_ochir": ona_ochir, "ona_yoq": ona_yoq,
+    }
+    for name, fn in cmds.items():
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_note))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
