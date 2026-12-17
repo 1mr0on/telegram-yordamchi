@@ -2,12 +2,14 @@
 import datetime as dt
 import logging
 import os
+import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+import ai
 from finder import answer as med_answer, lookup as med_lookup
 from medicines import MEDS, NOTES
 from content import EVENING_EX, MEALS, MORNING_EX, MOM_EX, MOM_MEALS, MOM_TIPS
@@ -188,18 +190,63 @@ HELP = """Buyruqlar:
 /vaqt 06:30 21:45 — ertalabki va kechki xabar vaqtlari
 /ona_ochir, /ona_yoq — onam rejasini o'chirish/yoqish
 Dori nomini shunchaki yozing (masalan: nimesil) yoki /dori nomi — uyda bunday dori bormi, nima uchun, alternativi (masalan: /dori nimesil, /dori og'riq)
-/dorilar — uydagi barcha dorilar ro'yxati"""
+/dorilar — uydagi barcha dorilar ro'yxati
+/savol matn — AI'ga savol
+/guruh — (guruhda yozing) shu guruhni oilaviy guruh qilish"""
+
+
+MEMBER_HELP = """Salom! Men oilaviy yordamchiman. Quyidagilarni so'rang:
+• Dori nomini yozing (masalan: nimesil) — uyda bormi, nima uchun, alternativi
+• /ovqat — bugungi ratsion, /mashq — mashqlar, /ona — onam rejasi
+• /savol matn yoki guruhda savolni "?" bilan tugating yoki meni @ bilan chaqiring"""
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not OWNER_ID and not get_setting("owner_user"):
         set_setting("owner_user", update.effective_user.id)
     if not is_owner(update):
-        await update.message.reply_text("Bu shaxsiy bot.")
+        if await is_member(update, context):
+            await update.message.reply_text(MEMBER_HELP)
+        else:
+            await update.message.reply_text("Bu oilaviy bot.")
+        return
+    if update.effective_chat.type != "private":
         return
     set_setting("owner_chat", update.effective_chat.id)
     reschedule(context.application)
     await update.message.reply_text("Salom! Men sizning shaxsiy yordamchingizman.\n\n" + HELP)
+
+
+def family_chat():
+    v = get_setting("family_chat")
+    return int(v) if v else None
+
+
+async def is_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Egasi yoki oilaviy guruh a'zosi (guruhda yoki shaxsiy yozishmada)."""
+    if is_owner(update):
+        return True
+    fam = family_chat()
+    if not fam:
+        return False
+    if update.effective_chat.id == fam:
+        return True
+    if update.effective_chat.type == "private":
+        try:
+            m = await context.bot.get_chat_member(fam, update.effective_user.id)
+            return m.status in ("member", "administrator", "creator", "restricted")
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def member_ok(fn):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await is_member(update, context):
+            return
+        await fn(update, context)
+
+    return wrapper
 
 
 def owner_only(fn):
@@ -258,17 +305,17 @@ async def ochir(update, context):
     await update.message.reply_text("O'chirildi.\n\n" + schedule_text())
 
 
-@owner_only
+@member_ok
 async def ovqat(update, context):
     await update.message.reply_text(meal_text())
 
 
-@owner_only
+@member_ok
 async def mashq(update, context):
     await update.message.reply_text(exercise_text("ertalab") + "\n\n" + exercise_text("kechqurun"))
 
 
-@owner_only
+@member_ok
 async def ona(update, context):
     await update.message.reply_text(meal_text(mom=True) + "\n\n" + exercise_text("ona"))
 
@@ -289,16 +336,83 @@ async def qayd(update, context):
     await update.message.reply_text("✅ Saqlandi.")
 
 
-@owner_only
-async def plain_note(update, context):
-    text = update.message.text
-    med = med_lookup(text)
-    if med:  # qisqa xabar dori nomiga o'xshasa, dori ma'lumotini beramiz
-        await update.message.reply_text(med[:4000])
+async def ai_reply(update: Update, text: str):
+    if not ai.enabled():
+        await update.message.reply_text("Bu savolga hozir javob bera olmayman (AI ulanmagan).")
         return
-    save_note(text)
-    hint = " (Dori nomi bo'lsa — uyda topilmadi.)" if len(text.split()) <= 2 else ""
-    await update.message.reply_text("✅ Qayd saqlandi." + hint)
+    ctx = ""
+    rt = update.message.reply_to_message
+    if rt and (rt.text or rt.caption):
+        ctx = (rt.text or rt.caption)[:500]
+    try:
+        await update.get_bot().send_chat_action(update.effective_chat.id, "typing")
+        out = await ai.ask(text, ctx)
+    except Exception:  # noqa: BLE001
+        log.exception("AI xato")
+        await update.message.reply_text("Hozir javob bera olmadim, birozdan keyin qayta urinib ko'ring.")
+        return
+    await update.message.reply_text(out[:4000] or "Javob topilmadi.")
+
+
+@member_ok
+async def savol(update, context):
+    q = " ".join(context.args).strip()
+    if not q:
+        await update.message.reply_text("Namuna: /savol Kechqurun nima yesam yaxshi?")
+        return
+    await ai_reply(update, q)
+
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    text = (msg.text or "").strip()
+    if not text:
+        return
+    chat = update.effective_chat
+    bot_name = (context.bot.username or "").lower()
+    if chat.type in ("group", "supergroup"):
+        if chat.id != family_chat():
+            return
+        mentioned = bool(bot_name) and f"@{bot_name}" in text.lower()
+        replied = bool(msg.reply_to_message and msg.reply_to_message.from_user
+                       and msg.reply_to_message.from_user.id == context.bot.id)
+        if not (mentioned or replied or text.endswith("?")):
+            return
+        if bot_name:
+            text = re.sub(f"@{bot_name}", "", text, flags=re.I).strip()
+        med = med_lookup(text.rstrip("?").strip())
+        if med:
+            await msg.reply_text(med[:4000])
+        else:
+            await ai_reply(update, text)
+        return
+    # shaxsiy yozishma
+    if is_owner(update):
+        med = med_lookup(text)
+        if med:  # qisqa xabar dori nomiga o'xshasa, dori ma'lumotini beramiz
+            await msg.reply_text(med[:4000])
+            return
+        save_note(text)
+        hint = " (Dori nomi bo'lsa — uyda topilmadi.)" if len(text.split()) <= 2 else ""
+        await msg.reply_text("✅ Qayd saqlandi." + hint)
+    elif await is_member(update, context):
+        med = med_lookup(text)
+        if med:
+            await msg.reply_text(med[:4000])
+        else:
+            await ai_reply(update, text)
+
+
+@owner_only
+async def guruh(update, context):
+    if update.effective_chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Bu buyruqni oilaviy guruhning o'zida yozing.")
+        return
+    set_setting("family_chat", update.effective_chat.id)
+    await update.message.reply_text(
+        "✅ Oilaviy guruh sifatida saqlandi. Endi guruh a'zolari dori, ovqat, mashq va savollar uchun foydalana oladi. "
+        "Savolni '?' bilan tugating yoki meni @ bilan chaqiring. Qaydlar va vazn faqat egasida qoladi."
+    )
 
 
 @owner_only
@@ -368,7 +482,7 @@ async def ona_yoq(update, context):
     await update.message.reply_text("Onam rejasi ertalabki xabarga qo'shildi.")
 
 
-@owner_only
+@member_ok
 async def dori(update, context):
     q = " ".join(context.args).strip()
     if not q:
@@ -377,7 +491,7 @@ async def dori(update, context):
     await update.message.reply_text(med_answer(q)[:4000])
 
 
-@owner_only
+@member_ok
 async def dorilar(update, context):
     lines = [f"{i}. {m[0]}" for i, m in enumerate(MEDS, 1)]
     text = f"💊 Uydagi dorilar ({len(MEDS)} ta):\n" + "\n".join(lines)
@@ -397,11 +511,11 @@ def main():
         "start": start, "help": help_cmd, "bugun": today, "reja": reja, "qosh": qosh, "ochir": ochir,
         "ovqat": ovqat, "mashq": mashq, "ona": ona, "qayd": qayd, "qaydlar": qaydlar, "hafta": hafta,
         "vazn": vazn, "ona_vazn": ona_vazn, "vaznlar": vaznlar, "vaqt": vaqt,
-        "dori": dori, "dorilar": dorilar, "ona_ochir": ona_ochir, "ona_yoq": ona_yoq,
+        "dori": dori, "savol": savol, "guruh": guruh, "dorilar": dorilar, "ona_ochir": ona_ochir, "ona_yoq": ona_yoq,
     }
     for name, fn in cmds.items():
         app.add_handler(CommandHandler(name, fn))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_note))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.run_polling()
 
 
