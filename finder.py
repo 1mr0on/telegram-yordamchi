@@ -87,3 +87,13 @@ def answer(q: str) -> str:
 
 
 FOOT = "⚠️ Doza va almashtirishni shifokor yoki dorixonachi bilan kelishing."
+
+
+def lookup(q: str):
+    """Oddiy xabar uchun: dori topilsa javob matni, aks holda None."""
+    if len(q.split()) > 3:
+        return None
+    exact, _similar, by_inn = search(q)
+    if exact or by_inn or group_hits(q):
+        return answer(q)
+    return None

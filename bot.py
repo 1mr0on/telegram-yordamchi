@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from finder import answer as med_answer
+from finder import answer as med_answer, lookup as med_lookup
 from medicines import MEDS, NOTES
 from content import EVENING_EX, MEALS, MORNING_EX, MOM_EX, MOM_MEALS, MOM_TIPS
 
@@ -187,7 +187,7 @@ HELP = """Buyruqlar:
 /vaznlar — vazn tarixi
 /vaqt 06:30 21:45 — ertalabki va kechki xabar vaqtlari
 /ona_ochir, /ona_yoq — onam rejasini o'chirish/yoqish
-/dori nomi — uyda bunday dori bormi, nima uchun, alternativi (masalan: /dori nimesil, /dori og'riq)
+Dori nomini shunchaki yozing (masalan: nimesil) yoki /dori nomi — uyda bunday dori bormi, nima uchun, alternativi (masalan: /dori nimesil, /dori og'riq)
 /dorilar — uydagi barcha dorilar ro'yxati"""
 
 
@@ -291,8 +291,14 @@ async def qayd(update, context):
 
 @owner_only
 async def plain_note(update, context):
-    save_note(update.message.text)
-    await update.message.reply_text("✅ Qayd saqlandi.")
+    text = update.message.text
+    med = med_lookup(text)
+    if med:  # qisqa xabar dori nomiga o'xshasa, dori ma'lumotini beramiz
+        await update.message.reply_text(med[:4000])
+        return
+    save_note(text)
+    hint = " (Dori nomi bo'lsa — uyda topilmadi.)" if len(text.split()) <= 2 else ""
+    await update.message.reply_text("✅ Qayd saqlandi." + hint)
 
 
 @owner_only
