@@ -67,7 +67,11 @@ async def upload(path: str, filename: str, mime: str, sub: str) -> str:
         )
         r.raise_for_status()
         url = r.headers["Location"]
-        with open(path, "rb") as f:
-            r = await c.put(url, headers={"Content-Length": str(size), "Content-Type": mime}, content=f.read())
+        async def chunks():
+            with open(path, "rb") as f:
+                while block := f.read(8 * 1024 * 1024):
+                    yield block
+
+        r = await c.put(url, headers={"Content-Length": str(size), "Content-Type": mime}, content=chunks())
         r.raise_for_status()
         return r.json().get("webViewLink", "")

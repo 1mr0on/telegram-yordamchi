@@ -10,6 +10,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 import ai
+import bigfile
 import drive
 from finder import answer as med_answer, lookup as med_lookup
 from medicines import MEDS, NOTES
@@ -422,17 +423,29 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         return
     size = getattr(f, "file_size", 0) or 0
-    if size > 20 * 1024 * 1024:
-        await msg.reply_text("⚠️ Fayl 20 MB dan katta, Telegram bot orqali yuklab bo'lmaydi. (Katta fayllar qo'llab-quvvatlanishi keyin ulanadi.)")
+    big = size > 20 * 1024 * 1024
+    if big and not bigfile.enabled():
+        await msg.reply_text("⚠️ Fayl 20 MB dan katta, saqlab bo'lmadi.")
+        return
+    if size > 1900 * 1024 * 1024:
+        await msg.reply_text("⚠️ Fayl 2 GB dan katta, saqlab bo'lmadi.")
         return
     who = (msg.from_user.first_name if msg.from_user else "noma'lum").replace("/", "-")
     stamp = msg.date.astimezone(TZ).strftime("%Y-%m-%d_%H-%M-%S")
     name = f"{stamp}_{who}.{ext}"
     sub = f"{kind}/{msg.date.astimezone(TZ).strftime('%Y-%m')}"
-    path = f"/tmp/{f.file_unique_id}.{ext}"
+    tmpdir = os.path.dirname(DB_PATH) or "."
+    path = f"{tmpdir}/tmp_{f.file_unique_id}.{ext}"
     try:
-        tg = await context.bot.get_file(f.file_id)
-        await tg.download_to_drive(path)
+        if big:
+            await msg.reply_text("⏳ Katta fayl, yuklanmoqda...")
+            got = await bigfile.download(msg.chat_id, msg.message_id, f"{tmpdir}/tmp_big")
+            if not got:
+                raise RuntimeError("katta fayl yuklanmadi")
+            path = got
+        else:
+            tg = await context.bot.get_file(f.file_id)
+            await tg.download_to_drive(path)
         await drive.upload(path, name, mime, sub)
         await msg.set_reaction("👍")
     except Exception:  # noqa: BLE001
@@ -546,7 +559,7 @@ async def post_init(app: Application):
 
 def main():
     init_db()
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app = Application.builder().token(TOKEN).post_init(post_init).concurrent_updates(True).build()
     cmds = {
         "start": start, "help": help_cmd, "bugun": today, "reja": reja, "qosh": qosh, "ochir": ochir,
         "ovqat": ovqat, "mashq": mashq, "ona": ona, "qayd": qayd, "qaydlar": qaydlar, "hafta": hafta,
