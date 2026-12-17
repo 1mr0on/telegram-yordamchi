@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from finder import answer as med_answer
+from medicines import MEDS, NOTES
 from content import EVENING_EX, MEALS, MORNING_EX, MOM_EX, MOM_MEALS, MOM_TIPS
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -184,7 +186,9 @@ HELP = """Buyruqlar:
 /ona_vazn 90 — onamning vaznini yozish
 /vaznlar — vazn tarixi
 /vaqt 06:30 21:45 — ertalabki va kechki xabar vaqtlari
-/ona_ochir, /ona_yoq — onam rejasini o'chirish/yoqish"""
+/ona_ochir, /ona_yoq — onam rejasini o'chirish/yoqish
+/dori nomi — uyda bunday dori bormi, nima uchun, alternativi (masalan: /dori nimesil, /dori og'riq)
+/dorilar — uydagi barcha dorilar ro'yxati"""
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -358,6 +362,24 @@ async def ona_yoq(update, context):
     await update.message.reply_text("Onam rejasi ertalabki xabarga qo'shildi.")
 
 
+@owner_only
+async def dori(update, context):
+    q = " ".join(context.args).strip()
+    if not q:
+        await update.message.reply_text("Namuna: /dori nimesil yoki /dori ibuprofen yoki /dori og'riq")
+        return
+    await update.message.reply_text(med_answer(q)[:4000])
+
+
+@owner_only
+async def dorilar(update, context):
+    lines = [f"{i}. {m[0]}" for i, m in enumerate(MEDS, 1)]
+    text = f"💊 Uydagi dorilar ({len(MEDS)} ta):\n" + "\n".join(lines)
+    for i in range(0, len(text), 3800):
+        await update.message.reply_text(text[i:i + 3800])
+    await update.message.reply_text(NOTES)
+
+
 async def post_init(app: Application):
     reschedule(app)
 
@@ -369,7 +391,7 @@ def main():
         "start": start, "help": help_cmd, "bugun": today, "reja": reja, "qosh": qosh, "ochir": ochir,
         "ovqat": ovqat, "mashq": mashq, "ona": ona, "qayd": qayd, "qaydlar": qaydlar, "hafta": hafta,
         "vazn": vazn, "ona_vazn": ona_vazn, "vaznlar": vaznlar, "vaqt": vaqt,
-        "ona_ochir": ona_ochir, "ona_yoq": ona_yoq,
+        "dori": dori, "dorilar": dorilar, "ona_ochir": ona_ochir, "ona_yoq": ona_yoq,
     }
     for name, fn in cmds.items():
         app.add_handler(CommandHandler(name, fn))
